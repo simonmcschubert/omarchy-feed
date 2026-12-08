@@ -2,8 +2,10 @@
 
 A feed reader for [Omarchy](https://omarchy.org/): YouTube channels,
 newsletters such as Substack, and any site with an RSS feed, in one list.
-Videos open in Omarchy's YouTube app. Articles are saved with their images
-and read here in a quiet reader, without ads, embeds or header images.
+Articles are saved with their images and read here in a quiet reader,
+without ads, embeds or header images. Videos open there with their
+transcript and, with [Claude Code](https://claude.com/claude-code), a
+summary that follows a template of yours; they play in Omarchy's YouTube app.
 
 Nothing runs in the background. Feed syncs when it opens and when you press
 **Sync**; its small local server stops when the window closes.
@@ -94,18 +96,21 @@ The data directory stays.
 - **Reader**: opens an article. It shows what was removed (for example
   "Removed: 5 ads, 1 poll"). **Open original** opens the article in the
   browser. Links open in the browser too; links to X (`x.com`) open in
-  Omarchy's X app.
-- **Settings**: add a source by its address, remove one, pick how the
-  reader sets articles, see where the data is, and choose which updates
-  Feed offers (see [Update](#update)). **Reader** has four styles:
+  Omarchy's X app. A video opens with its summary and its transcript (see
+  [Videos](#videos-transcripts-and-summaries)); **Watch on YouTube** plays
+  it, and each time in the summary or the transcript plays it from there.
+- **Settings**: add a source by its address, remove one, turn on summaries
+  and write their templates, pick how the reader sets articles, see where
+  the data is, and choose which updates Feed offers (see
+  [Update](#update)). **Reader** has four styles:
   Editorial serif (Source Serif text with Inter headings, the default),
   Modern sans (Inter), Book serif (Literata) and System sans (Noto Sans).
   Feed brings the first three fonts with it. On dark themes
   their text is set a little lighter, because light text on a dark
   background looks bolder.
 
-Videos open in Omarchy's YouTube app, and links to X in its X app. When the
-app is open, Feed switches to it and the link takes the place of what it
+Videos play in Omarchy's YouTube app, and links to X open in its X app. When
+the app is open, Feed switches to it and the link takes the place of what it
 showed. A web app can't be sent to another address, so a new window opens
 where the old one is, and the old one closes; Back does not return to the
 previous page. When the app is not open, it opens on the first empty
@@ -116,12 +121,13 @@ empty.
 | --- | --- |
 | `Ctrl+1` / `Ctrl+2` | Feed / Settings |
 | `j` / `k` (or `↓` / `↑`) | Next / previous item |
-| `Enter` or `o` | Open the item: an article in the reader, a video in YouTube |
+| `Enter` or `o` | Open the item in the reader: an article, or a video with its summary |
 | `m` | Mark read or unread (also in the reader) |
 | `u` | Unread or all items |
 | `r` | Sync |
 | `Esc` | Back to the feed |
-| `o` in the reader | Open the original in the browser |
+| `o` in the reader | Open the original: an article in the browser, a video in YouTube |
+| `s` in the reader | Summarize the video (again) with the template picked |
 
 ![Reader](docs/reader.png)
 
@@ -150,6 +156,46 @@ whether or when it was read.
 Read items are deleted 30 days after they were marked read. Unread items are
 kept.
 
+### Videos: transcripts and summaries
+
+During a sync, Feed fetches the transcript of each new video from its
+captions on YouTube: those YouTube's player picks for the video's own
+language, else the auto-generated ones. It asks YouTube the way its Android
+app does, as the web player's captions now need a token. Captions can come
+hours after an upload, so a video without them is tried again at each sync
+for two days. A video with no captions at all (some music, for example) has
+no transcript. YouTube changes these details now and then; when transcripts
+stop coming, a Feed update fixes it.
+
+Summaries need [Claude Code](https://claude.com/claude-code), installed and
+logged in (run `claude` once). Turn them on in Settings › Summaries: after a
+sync, Claude (Opus 5.5) summarizes the unread videos of the last week, one
+at a time, while Feed is open. A video opened in the reader can be
+summarized, or summarized again, with any template, read or not (`s`).
+
+A template says what a summary is to say, in plain words. Feed starts with
+three:
+
+- **Briefing**, the default: an executive summary, the key consequences
+  and assumptions, an outside perspective, and what is relevant to a
+  private person in Germany born between 1985 and 1995, in the language
+  of the video.
+- **Key points**: what the video is about, then its points in order.
+- **Worth watching?**: whether reading about it is enough.
+
+They can be changed, and new ones can say anything, such as "Three
+bullets, in German". Feed gives Claude the transcript with times, the
+title, the channel and the date, and the template. New videos follow the
+template picked in Settings. Claude writes times as `[4:05]`,
+and the reader makes them links that play the video from there.
+
+Summaries are made through Claude Code on your Claude subscription, so they
+count towards its limits, and Anthropic receives what Feed gives Claude. Feed runs `claude -p` with the login of the desktop session: the
+account in `~/.claude`, unless `CLAUDE_CONFIG_DIR` is set there. A summary
+that fails (Claude Code not logged in, say) is tried again after the next
+sync; after three failures the video waits until it is asked for in the
+reader. The reason shows in the reader and in Settings.
+
 ### Ads
 
 Newsletters mark their ads in different ways, so each one needs its own rule
@@ -171,7 +217,8 @@ the reader shows what was found.
 ## Data
 
 `~/.local/state/omarchy-feed/`, in a directory only the owner can open:
-`feed.db` (SQLite: sources, items and the cleaned articles) and `images/`.
+`feed.db` (SQLite: sources, items, the cleaned articles, the transcripts and
+summaries of videos, and the templates) and `images/`.
 `server.log` holds the server's errors.
 
 ## Security
@@ -184,10 +231,18 @@ network. Saved articles keep only plain text tags, links and images; images
 are checked to be pictures (JPEG, PNG, GIF, WebP or AVIF) before they are
 saved.
 
+A transcript is whatever was said in the video, so it could hold
+instructions meant for Claude. Claude Code runs for a summary without any
+tools, MCP servers, settings, hooks, plugins or skills, in an empty
+directory, and does not save the session: all it can do is write text. The
+reader shows a summary as text with a few Markdown styles (paragraphs,
+lists, headings, bold, italics and times); nothing in it becomes HTML.
+
 ## Development
 
 ```text
-server.py          # local server: page, API, sync, images, SQLite, /api/update
+server.py          # local server: page, API, sync, images, transcripts,
+                   # summaries (claude -p), SQLite, /api/update
 omarchy-feed       # launcher: starts the server, opens or focuses the window
 setup              # launcher entry; --remove undoes
 update             # finds, downloads and installs releases or previews
@@ -196,6 +251,7 @@ app/
 ├── index.html
 ├── app.mjs        # Feed, Reader and Settings; the sync loop
 ├── clean.mjs      # article cleanup and the rules per source (no network)
+├── markdown.mjs   # reads a summary's Markdown, for the reader to build as text
 ├── update.mjs     # the update button, and the channel in Settings
 ├── style.css      # including the reader's four styles
 └── fonts/         # Source Serif 4, Inter, Literata (Latin, OFL)
@@ -212,7 +268,7 @@ starts, so restart it to see changes there. Tests:
 
 ```bash
 npm ci                                    # jsdom for the cleanup tests
-node --test                               # clean.mjs, update.mjs, the scripts
+node --test                               # clean.mjs, markdown.mjs, update.mjs, the scripts
 python3 -m unittest discover -s test      # server.py
 ```
 

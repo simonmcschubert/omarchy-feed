@@ -1,6 +1,8 @@
 // Feed: the three views (Feed, Reader, Settings) and the sync. The server
 // fetches; this page cleans each new article (clean.mjs) and posts it back.
+// Videos open in the reader too, with their transcript and summary.
 import { cleanArticle } from './clean.mjs';
+import { clock, parseMarkdown } from './markdown.mjs';
 import { startUpdates } from './update.mjs';
 
 const state = {
@@ -9,15 +11,23 @@ const state = {
   dataDir: '',
   keepReadDays: 30,
   readerStyle: null, // Settings > Reader: one of READER_STYLES
+  templates: [], // Settings > Summaries: {id, name, prompt}
+  // Claude Code's summaries: on (for new videos), claude (found), template
+  // (the default's id), waiting (videos), running, working (a video's id),
+  // error (of the last one), model.
+  summaries: { on: false, claude: false, template: null, waiting: 0, running: false, working: null, error: '', model: '' },
+  editing: null, // the template being edited in Settings: {id (null: a new one), name, prompt}
+  pickedTemplate: null, // the reader's template for the next summary; null: the default
   view: 'feed', // feed | reader | settings
   show: 'unread', // unread | all
   source: 0, // 0: all sources
   selected: 0,
-  reader: null, // the open article, with its content
+  reader: null, // the open article or video, with its content
   feedScroll: 0,
   syncing: false,
   adding: false,
   status: '',
+  updatedLine: '', // "Updated 10:42", from the last sync
 };
 
 const $ = (id) => document.getElementById(id);
@@ -50,6 +60,9 @@ async function load() {
   state.items = data.items;
   state.dataDir = data.dataDir;
   state.keepReadDays = data.keepReadDays;
+  state.templates = data.templates;
+  state.summaries = data.summaries;
+  if (!state.templates.some((t) => t.id === state.pickedTemplate)) state.pickedTemplate = null;
   // Only this page changes the style, so the server's copy is read once.
   if (!state.readerStyle) {
     state.readerStyle = savedStyle = data.readerStyle;
@@ -86,18 +99,59 @@ async function sync() {
     state.syncing = false;
     render();
   }
+  watchSummaries();
 }
 
 // An article opened while it was still being saved shows its text once
-// the sync has saved it.
+// the sync has saved it; a video, its transcript and summary once they
+// come. True when the reader has something new to show.
 async function refreshReader() {
-  if (state.view !== 'reader' || state.reader?.state === 'ready') return;
+  if (state.view !== 'reader') return false;
   const open = state.reader;
   const item = state.items.find((i) => i.id === open.id);
-  if (!item || item.state === open.state) return;
-  const fresh = item.state === 'ready' ? await api('GET', `/api/items/${item.id}`) : item;
-  // Unless another article was opened in the meantime.
-  if (state.view === 'reader' && state.reader === open) state.reader = fresh;
+  if (!item) return false;
+  let fresh;
+  if (open.kind === 'video') {
+    fresh = await api('GET', `/api/items/${item.id}`);
+    if (VIDEO_FIELDS.every((key) => JSON.stringify(fresh[key]) === JSON.stringify(open[key]))) return false;
+  } else {
+    if (open.state === 'ready' || item.state === open.state) return false;
+    fresh = item.state === 'ready' ? await api('GET', `/api/items/${item.id}`) : item;
+  }
+  // Unless another item was opened in the meantime.
+  if (state.view !== 'reader' || state.reader !== open) return false;
+  state.reader = fresh;
+  return true;
+}
+
+const VIDEO_FIELDS = ['transcript', 'transcript_error', 'summary', 'summary_template', 'summary_error', 'summary_state'];
+
+// While Claude Code summarizes videos, the status line counts them, the feed
+// shows which wait, and the reader shows a summary once it is made.
+let watching = false;
+async function watchSummaries() {
+  if (watching) return;
+  watching = true;
+  try {
+    while (state.summaries.running) {
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      if (state.syncing || state.adding) continue; // they load and render themselves
+      const before = summaryStates();
+      await load();
+      const changed = (await refreshReader()) || summaryStates() !== before;
+      setStatus(updated(true));
+      // Settings would lose what is typed in it.
+      if (changed && state.view !== 'settings') render();
+    }
+  } catch {
+    // The server has stopped; api() says so.
+  } finally {
+    watching = false;
+  }
+}
+
+function summaryStates() {
+  return `${state.summaries.working}:${state.items.map((i) => i.summary_state).join()}`;
 }
 
 // Cleans the articles the server downloaded, three at a time.
@@ -137,13 +191,9 @@ function sourceOf(item) {
 
 async function openItem(item) {
   if (!item) return;
-  if (item.kind === 'video') {
-    await openUrl(item.url);
-    return;
-  }
   state.feedScroll = scrollY;
   let full = item;
-  if (item.state === 'ready') {
+  if (item.state === 'ready' || item.kind === 'video') {
     try {
       full = await api('GET', `/api/items/${item.id}`);
     } catch (error) {
@@ -164,6 +214,68 @@ async function openUrl(url) {
   } catch (error) {
     toast(error.message);
   }
+}
+
+// The video's address at a moment in it, as YouTube takes it.
+function atTime(url, seconds) {
+  const address = new URL(url);
+  address.searchParams.set('t', `${seconds}s`);
+  return address.href;
+}
+
+// Asks for a summary of the open video with the template picked in the
+// reader; it is made next.
+async function summarize(item) {
+  if (!canSummarize(item)) return;
+  try {
+    await api('POST', `/api/items/${item.id}/summarize`, { template: state.pickedTemplate ?? state.summaries.template });
+    await load();
+    await refreshReader();
+  } catch (error) {
+    toast(error.message, 6000);
+  }
+  render();
+  watchSummaries();
+}
+
+function canSummarize(item) {
+  return item?.kind === 'video' && item.transcript && item.summary_state !== 'waiting'
+    && state.summaries.claude && state.templates.length > 0;
+}
+
+async function saveSettings(body) {
+  try {
+    await api('POST', '/api/settings', body);
+    await load();
+  } catch (error) {
+    toast(error.message);
+  }
+  render();
+  watchSummaries();
+}
+
+async function saveTemplate() {
+  const { id, name, prompt } = state.editing;
+  try {
+    await api('POST', id ? `/api/templates/${id}` : '/api/templates', { name, prompt });
+    state.editing = null;
+    await load();
+  } catch (error) {
+    toast(error.message, 6000);
+  }
+  render();
+}
+
+async function removeTemplate(template) {
+  if (!confirm(`Remove the template ${template.name}?`)) return;
+  try {
+    await api('DELETE', `/api/templates/${template.id}`);
+    if (state.editing?.id === template.id) state.editing = null;
+    await load();
+  } catch (error) {
+    toast(error.message);
+  }
+  render();
 }
 
 async function setRead(item, read) {
@@ -203,6 +315,7 @@ async function addSource(address) {
     toast(`Added ${result.source.title}`);
     state.adding = false;
     render();
+    watchSummaries();
     return true;
   } catch (error) {
     state.adding = false;
@@ -291,11 +404,18 @@ function render() {
   else renderSettings();
 }
 
-// "Updated 10:42", and how many sources failed in their last sync.
-function updated() {
-  const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  const failed = state.sources.filter((s) => s.error).length;
-  return `Updated ${time}` + (failed ? ` · ${failed} ${failed === 1 ? 'source' : 'sources'} failed` : '');
+// "Updated 10:42", how many sources failed in their last sync, and the
+// videos Claude Code is summarizing. `again` keeps the time of the sync.
+function updated(again = false) {
+  if (!again || !state.updatedLine) {
+    const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const failed = state.sources.filter((s) => s.error).length;
+    state.updatedLine = `Updated ${time}` + (failed ? ` · ${failed} ${failed === 1 ? 'source' : 'sources'} failed` : '');
+  }
+  const { claude, running, waiting, error } = state.summaries;
+  if (claude && running && waiting) return `${state.updatedLine} · summarizing ${waiting} ${waiting === 1 ? 'video' : 'videos'}`;
+  if (claude && error && waiting) return `${state.updatedLine} · a summary failed`;
+  return state.updatedLine;
 }
 
 function setStatus(text) {
@@ -340,7 +460,8 @@ function renderFeed() {
 
 function feedRow(item, index) {
   const source = sourceOf(item);
-  const flag = item.kind === 'video' ? null
+  const flag = item.kind === 'video'
+    ? (item.summary_state === 'waiting' && state.summaries.claude ? h('span', { class: 'flag' }, 'summarizing') : null)
     : item.state === 'failed' ? h('span', { class: 'flag bad', title: item.error || '' }, 'not saved')
     : item.state !== 'ready' ? h('span', { class: 'flag' }, 'saving')
     : null;
@@ -364,8 +485,12 @@ function renderReader() {
     h('button', { onclick: () => show('feed'), title: 'Esc' }, '← Feed'),
     h('span', { class: 'grow' }),
     h('button', { onclick: () => setRead(item, !item.read_at), title: 'm' }, item.read_at ? 'Mark unread' : 'Mark read'),
-    h('button', { onclick: () => openUrl(item.url), title: 'o' }, 'Open original'),
+    h('button', { onclick: () => openUrl(item.url), title: 'o' }, item.kind === 'video' ? 'Watch on YouTube' : 'Open original'),
   );
+  if (item.kind === 'video') {
+    main.replaceChildren(bar, videoReader(item, source));
+    return;
+  }
   const words = item.content ? item.content.replace(/<[^>]+>/g, ' ').split(/\s+/).filter(Boolean).length : 0;
   const meta = [source?.title, when(item.published || item.added_at, true), words ? `${Math.max(1, Math.round(words / 230))} min read` : null].filter(Boolean).join(' · ');
   const article = h('article', { class: 'reader' },
@@ -388,6 +513,95 @@ function renderReader() {
     article.append(h('p', { class: 'notice' }, 'This article is saved during the next sync (r).'));
   }
   main.replaceChildren(bar, article);
+}
+
+// A video: its summary, then its transcript.
+function videoReader(item, source) {
+  const transcript = item.transcript;
+  const length = transcript ? transcript.paragraphs.at(-1)[0] : 0;
+  const meta = [source?.title, when(item.published || item.added_at, true), length ? `${Math.max(1, Math.round(length / 60))} min video` : null];
+  const article = h('article', { class: 'reader video' },
+    h('h1', {}, item.title),
+    h('p', { class: 'meta' }, meta.filter(Boolean).join(' · ')));
+  if (!transcript) {
+    article.append(h('p', { class: 'notice' }, item.transcript_error
+      ? `No transcript: ${item.transcript_error}. Feed tries again during the next syncs, for two days.`
+      : 'The transcript is fetched during the next sync (r).'));
+    return article;
+  }
+  const about = (transcript.auto ? 'Auto-generated captions' : 'Captions') + (transcript.language ? `, ${transcript.language}` : '');
+  article.append(
+    summarySection(item),
+    h('section', { class: 'transcript' },
+      h('div', { class: 'section-head' }, h('h2', {}, 'Transcript'), h('span', { class: 'about' }, about)),
+      h('div', { class: 'content' }, transcript.paragraphs.map(([start, text]) => h('p', {}, timeLink(item, start, clock(start)), ' ', text)))),
+  );
+  return article;
+}
+
+function summarySection(item) {
+  const { claude, on, running, working } = state.summaries;
+  const head = h('div', { class: 'section-head' }, h('h2', {}, 'Summary'),
+    item.summary_template && item.summary ? h('span', { class: 'about' }, item.summary_template) : null);
+  if (claude && state.templates.length) {
+    const picked = state.pickedTemplate ?? state.summaries.template;
+    head.append(
+      h('span', { class: 'grow' }),
+      h('select', { 'aria-label': 'Template', onchange: (e) => { state.pickedTemplate = Number(e.target.value); } },
+        state.templates.map((t) => h('option', { value: String(t.id), selected: t.id === picked }, t.name))),
+      h('button', { onclick: () => summarize(item), disabled: !canSummarize(item), title: 's' }, item.summary ? 'Summarize again' : 'Summarize'),
+    );
+  }
+  const section = h('section', { class: 'summary' }, head);
+  const waiting = item.summary_state === 'waiting';
+  if (waiting && !claude) {
+    section.append(h('p', { class: 'notice' }, NO_CLAUDE));
+  } else if (waiting && working === item.id) {
+    section.append(h('p', { class: 'notice' }, item.summary ? 'Claude is summarizing the video again…' : 'Claude is summarizing the video…'));
+  } else if (waiting && item.summary_error) {
+    section.append(h('p', { class: 'notice bad' }, `The last try failed: ${item.summary_error}. Feed tries again after the next sync.`));
+  } else if (waiting) {
+    section.append(h('p', { class: 'notice' }, running ? 'Claude summarizes the video after the ones before it.' : 'Claude summarizes the video after the next sync.'));
+  } else if (item.summary_state === 'failed') {
+    section.append(h('p', { class: 'notice bad' }, `The summary failed: ${item.summary_error || 'unknown error'}.`));
+  } else if (!item.summary) {
+    section.append(h('p', { class: 'notice' }, !claude ? NO_CLAUDE
+      : !state.templates.length ? 'Add a template in Settings to summarize videos.'
+      : on ? 'This video is not summarized by itself, as it is older or read. Summarize it with the template picked above.'
+      : 'Summarize the video with the template picked above, or turn on summaries of new videos in Settings.'));
+  }
+  if (item.summary) {
+    section.append(h('div', { class: 'content' }, markdownNodes(parseMarkdown(item.summary), item)));
+  }
+  return section;
+}
+
+const NO_CLAUDE = 'Summaries need Claude Code, which Feed did not find. Install it and log in by running claude once.';
+
+// A summary's Markdown, built from text nodes (markdown.mjs).
+function markdownNodes(blocks, item) {
+  return blocks.map((block) => {
+    if (block.type === 'h') return h('h3', {}, inlineNodes(block.inline, item));
+    if (block.type === 'hr') return h('hr');
+    if (block.type === 'ul' || block.type === 'ol') {
+      return h(block.type, {}, block.items.map((li) => h('li', {}, inlineNodes(li.inline, item), markdownNodes(li.children, item))));
+    }
+    return h('p', {}, inlineNodes(block.inline, item));
+  });
+}
+
+function inlineNodes(parts, item) {
+  return parts.map((part) => part.type === 'text' ? part.text
+    : part.type === 'strong' ? h('strong', {}, inlineNodes(part.children, item))
+    : part.type === 'em' ? h('em', {}, inlineNodes(part.children, item))
+    : part.type === 'code' ? h('code', {}, part.text)
+    : timeLink(item, part.seconds, part.text));
+}
+
+// A moment in the video, which opens it there in YouTube.
+function timeLink(item, seconds, text) {
+  const url = atTime(item.url, seconds);
+  return h('a', { href: url, class: 'time', title: `Watch from ${clock(seconds)}`, onclick: (e) => { e.preventDefault(); openUrl(url); } }, text);
 }
 
 const REMOVED_NAMES = {
@@ -428,7 +642,9 @@ function renderSettings() {
     h('h2', {}, 'Sources'),
     sources,
     form,
-    h('p', { class: 'muted small' }, 'A new source starts with its three newest items. Videos open in the YouTube app; articles are saved with their images and read here, without ads.'),
+    h('p', { class: 'muted small' }, 'A new source starts with its three newest items. Articles are saved with their images and read here, without ads; videos open here with their transcript and summary.'),
+    h('h2', {}, 'Summaries'),
+    summarySettings(),
     h('h2', { id: 'reader-style' }, 'Reader'),
     h('div', { class: 'choices reader-styles', role: 'radiogroup', 'aria-labelledby': 'reader-style' },
       READER_STYLES.map(([value, name, about]) => h('label', {},
@@ -445,6 +661,53 @@ function renderSettings() {
   if (!state.sources.length && !state.adding) input.focus();
 }
 
+// Settings > Summaries: summaries of new videos on or off, and the
+// templates, the default one picked.
+function summarySettings() {
+  const { claude, on, error, model } = state.summaries;
+  const templates = state.templates.length
+    ? h('ul', { class: 'sources templates' }, state.templates.map((t) => h('li', {},
+        h('label', { class: 'grow' },
+          h('input', { type: 'radio', name: 'summary-template', checked: t.id === state.summaries.template, onchange: () => saveSettings({ summaryTemplate: t.id }) }),
+          h('span', { class: 'name' }, t.name),
+          h('span', { class: 'meta' }, t.prompt.split('\n')[0])),
+        h('button', { onclick: () => editTemplate({ ...t }) }, 'Edit'),
+        h('button', { onclick: () => removeTemplate(t) }, 'Remove'))))
+    : h('p', { class: 'muted' }, 'No templates. Add one to summarize videos.');
+  return h('div', {},
+    h('label', { class: 'toggle' },
+      h('input', { type: 'checkbox', checked: on, disabled: !claude && !on, onchange: (e) => saveSettings({ summaries: e.target.checked }) }),
+      h('span', {}, 'Summarize new videos with Claude Code')),
+    h('p', { class: 'muted small' }, claude
+      ? `During a sync Feed fetches each new video's captions from YouTube. With this on, Claude (${model}) then summarizes the unread videos of the last week, through Claude Code on your Claude subscription: Feed sends it the transcript, the title and the channel, and the template. Any video can be summarized in the reader.`
+      : NO_CLAUDE),
+    error ? h('p', { class: 'small bad' }, `The last summary failed: ${error}`) : null,
+    h('p', { class: 'small' }, 'Templates say what a summary is to say. New videos follow the one picked.'),
+    templates,
+    state.editing ? templateEditor() : h('button', { onclick: () => editTemplate({ id: null, name: '', prompt: '' }) }, 'New template'),
+  );
+}
+
+function editTemplate(template) {
+  state.editing = template;
+  render();
+  main.querySelector(template.id ? '.template-editor textarea' : '.template-editor input')?.focus();
+}
+
+function templateEditor() {
+  const editing = state.editing;
+  const name = h('input', { type: 'text', value: editing.name, placeholder: 'Name', 'aria-label': 'Name', maxlength: '100', autocomplete: 'off', oninput: (e) => { editing.name = e.target.value; } });
+  const prompt = h('textarea', { rows: '9', 'aria-label': 'What the summary is to say', placeholder: 'What the summary is to say, for example: "List the key points with the time each starts. Write in English."', oninput: (e) => { editing.prompt = e.target.value; } }, editing.prompt);
+  const form = h('form', { class: 'template-editor', onsubmit: (e) => { e.preventDefault(); saveTemplate(); } },
+    name,
+    prompt,
+    h('div', { class: 'row' },
+      h('button', { type: 'submit' }, editing.id ? 'Save' : 'Add'),
+      h('button', { type: 'button', onclick: () => { state.editing = null; render(); } }, 'Cancel'),
+      h('span', { class: 'muted small' }, 'Feed gives Claude the transcript with times; Claude answers in Markdown, with moments as [4:05].')));
+  return form;
+}
+
 // The reader's styles, as server.py's READER_STYLES; style.css sets each.
 const READER_STYLES = [
   ['editorial', 'Editorial serif', 'Source Serif text with Inter headings, as on Medium (default)'],
@@ -457,12 +720,13 @@ const KIND_NAMES = { feed: 'RSS feed', youtube: 'channel feed', sitemap: 'site m
 const KEYS = [
   ['Ctrl+1 / Ctrl+2', 'Feed / Settings'],
   ['j / k', 'Next / previous item (also ↓ / ↑)'],
-  ['Enter / o', 'Open the item (videos open in YouTube)'],
+  ['Enter / o', 'Open the item: an article, or a video with its summary'],
   ['m', 'Mark read or unread'],
   ['u', 'Unread or all items'],
   ['r', 'Sync'],
   ['Esc', 'Back to the feed'],
-  ['o (reader)', 'Open the original in the browser'],
+  ['o (reader)', 'Open the original: an article in the browser, a video in YouTube'],
+  ['s (reader)', 'Summarize the video (again) with the template picked'],
 ];
 
 function when(seconds, long = false) {
@@ -498,8 +762,8 @@ addEventListener('keydown', (event) => {
     show(event.key === '1' ? 'feed' : 'settings');
     return;
   }
-  // Keys typed into a field stay there; a radio (Settings > Reader, Updates) has no use for them.
-  if (event.ctrlKey || event.altKey || event.metaKey || event.target.closest('input:not([type="radio"]), select, textarea')) return;
+  // Keys typed into a field stay there; a radio or checkbox (Settings) has no use for them.
+  if (event.ctrlKey || event.altKey || event.metaKey || event.target.closest('input:not([type="radio"], [type="checkbox"]), select, textarea')) return;
   const key = event.key;
   if (key === 'r') return void sync();
   if (state.view === 'feed') {
@@ -519,6 +783,7 @@ addEventListener('keydown', (event) => {
     if (key === 'Escape') show('feed');
     else if (key === 'm') setRead(item, !item.read_at);
     else if (key === 'o') openUrl(item.url);
+    else if (key === 's' && item.kind === 'video') summarize(item);
     else if (key === 'j') scrollBy({ top: 120 });
     else if (key === 'k') scrollBy({ top: -120 });
     else return;
