@@ -45,6 +45,14 @@ FIVE = [
     ("First", "one", "Mon, 09 Nov 2026 10:00:00 GMT", FULL),
 ]
 
+VIDEO_FEED = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
+ <title>Videos</title>
+ <author><name>Some Channel</name></author>
+ <entry><id>yt:video:abcdefghijk</id><yt:videoId>abcdefghijk</yt:videoId><title>A video with captions</title>
+  <link rel="alternate" href="https://www.youtube.com/watch?v=abcdefghijk"/><published>2026-11-13T17:00:00+00:00</published></entry>
+</feed>"""
+
 YOUTUBE_FEED = """<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
  <title>Videos</title>
@@ -56,20 +64,78 @@ YOUTUBE_FEED = """<?xml version="1.0" encoding="UTF-8"?>
 </feed>"""
 
 
+# YouTube's player answer about a video (fetch_transcript), shortened: its
+# captions in German, English and auto-generated English; for its audio the
+# player picks the English ones.
+def player(captions_url, status="OK", tracks=True):
+    answer = {"playabilityStatus": {"status": status, "reason": "This video is private"}}
+    if tracks:
+        answer["captions"] = {
+            "playerCaptionsTracklistRenderer": {
+                "captionTracks": [
+                    {"baseUrl": captions_url + "&lang=de&fmt=srv3", "languageCode": "de", "vssId": ".de"},
+                    {"baseUrl": captions_url + "&lang=en&fmt=srv3", "languageCode": "en", "vssId": ".en"},
+                    {"baseUrl": captions_url + "&lang=en&kind=asr&fmt=srv3", "languageCode": "en", "kind": "asr", "vssId": "a.en"},
+                ],
+                "audioTracks": [{"captionTrackIndices": [0, 1, 2], "defaultCaptionTrackIndex": 1}],
+                "defaultAudioTrackIndex": 0,
+            }
+        }
+    return json.dumps(answer)
+
+
+def json3(*lines):
+    """Captions in YouTube's json3 format, from (seconds, text) lines."""
+    events = [{"tStartMs": 0, "dDurationMs": 1000}]  # as YouTube starts them: without text
+    for seconds, text in lines:
+        events.append({"tStartMs": seconds * 1000, "dDurationMs": 2000, "segs": [{"utf8": text}]})
+        events.append({"tStartMs": seconds * 1000 + 1500, "segs": [{"utf8": "\n"}]})
+    return json.dumps({"events": events})
+
+
+CAPTIONS = json3((1, "Hello and welcome."), (12, "Today: transcripts."), (35, "They come from the captions."), (50, "That is all."))
+
+# Stands in for Claude Code. Files next to it decide what it does: answer is
+# what it answers, fail makes it fail as Claude Code does when not logged in,
+# slow makes it wait (and write its pid to pid). It writes its arguments to
+# args, what it was given to prompt and where it ran to cwd.
+FAKE_CLAUDE = """#!/bin/bash
+dir=$(dirname "$0")
+printf '%s\\n' "$@" > "$dir/args"
+cat > "$dir/prompt"
+pwd > "$dir/cwd"
+if [[ -e $dir/fail ]]; then
+  echo '{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}'
+  exit 1
+fi
+if [[ -e $dir/slow ]]; then
+  echo $$ > "$dir/pid"
+  sleep 30
+fi
+python3 -c 'import json, sys; print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": open(sys.argv[1]).read()}))' "$dir/answer"
+"""
+
+
 # shutdown() waits for serve_forever's next look at it: half a second by default.
 POLL = {"poll_interval": 0.01}
 
 
 class Web:
-    """A stand-in for the internet: path -> (status, content type, body)."""
+    """A stand-in for the internet: path -> (status, content type, body).
+    A POST gets the same answer as a GET; what it sent goes to `posted`."""
 
     def __init__(self):
         self.pages = {}
+        self.posted = []
         web = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
+
+            def do_POST(self):
+                web.posted.append((self.path, self.rfile.read(int(self.headers["Content-Length"]))))
+                self.do_GET()
 
             def do_GET(self):
                 status, content_type, body = web.pages.get(self.path, (404, "text/html", b"not found"))
@@ -105,8 +171,10 @@ class FeedTest(unittest.TestCase):
         self.opened = []
         self.start()
 
-    def start(self, idle=0):
-        self.server = server.FeedServer(0, Path(self.tmp.name) / "data", Path(self.tmp.name) / "colors.toml", idle=idle, opener=self.opened.append)
+    def start(self, idle=0, claude=lambda: None):
+        self.server = server.FeedServer(
+            0, Path(self.tmp.name) / "data", Path(self.tmp.name) / "colors.toml", idle=idle, opener=self.opened.append, claude=claude
+        )
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs=POLL, daemon=True)
         self.thread.start()
@@ -117,6 +185,7 @@ class FeedTest(unittest.TestCase):
             self.server.shutdown()
         self.server.stopped.set()
         self.server.server_close()
+        self.server.summarizer.close()
         self.server.store.close()
 
     def request(self, method, path, body=None, headers=None, timeout=10):
@@ -550,6 +619,247 @@ class FeedTest(unittest.TestCase):
             self.assertIn("editorial, modern, book, system", error)
         self.assertEqual(self.api("GET", "/api/state")["readerStyle"], "editorial")
 
+    # --- videos: transcripts and summaries
+
+    def youtube(self, player_answer=None, captions=CAPTIONS):
+        """A YouTube channel with one video; YouTube's player and captions
+        are served here."""
+        patcher = mock.patch.object(server, "YOUTUBE_PLAYER", self.web.url + "/youtubei/v1/player?prettyPrint=false")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.web.pages["/videos.xml"] = (200, "application/atom+xml", VIDEO_FEED)
+        self.web.pages["/youtubei/v1/player?prettyPrint=false"] = (200, "application/json", player_answer or player("{web}/api/timedtext?v=abcdefghijk"))
+        self.web.pages["/api/timedtext?v=abcdefghijk&lang=en&fmt=json3"] = (200, "application/json", captions)
+        channel = "https://www.youtube.com/channel/UCbRP3c757lWg9M-U7TyEkXA"
+        self.server.store.add_source(server.NewSource("youtube", "youtube", "youtube.com", "Some Channel", channel, self.web.url + "/videos.xml"))
+
+    def claude(self, answer="A summary, from [0:12] on."):
+        """Starts the server again with a stand-in for Claude Code; returns
+        the directory of its files."""
+        bin_dir = Path(self.tmp.name) / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "claude").write_text(FAKE_CLAUDE)
+        (bin_dir / "claude").chmod(0o755)
+        (bin_dir / "answer").write_text(answer)
+        self.stop()
+        self.start(claude=lambda: str(bin_dir / "claude"))
+        return bin_dir
+
+    def video(self):
+        return self.api("GET", f"/api/items/{self.items()[0]['id']}")
+
+    def summarized(self):
+        """The state once the summaries asked for are made, or have failed."""
+        for _ in range(200):
+            state = self.api("GET", "/api/state")
+            if not state["summaries"]["running"]:
+                return state
+            time.sleep(0.05)
+        self.fail("the summaries did not finish")
+
+    def test_a_video_gets_its_transcript_during_a_sync(self):
+        self.youtube()
+        self.api("POST", "/api/sync")
+        video = self.video()
+        self.assertEqual((video["kind"], video["title"]), ("video", "A video with captions"))
+        self.assertEqual(
+            video["transcript"],
+            {
+                "language": "en",
+                "auto": False,
+                "paragraphs": [[1, "Hello and welcome. Today: transcripts. They come from the captions."], [50, "That is all."]],
+            },
+        )
+        self.assertEqual((video["summary"], video["summary_state"]), (None, None))
+        asked = json.loads(self.web.posted[0][1])
+        self.assertEqual((asked["videoId"], asked["context"]["client"]["clientName"]), ("abcdefghijk", "ANDROID"))
+        self.api("POST", "/api/sync")
+        self.assertEqual(len(self.web.posted), 1)
+        summaries = self.api("GET", "/api/state")["summaries"]
+        self.assertEqual((summaries["on"], summaries["claude"], summaries["waiting"]), (False, False, 0))
+
+    def test_captions_that_are_not_there_yet_are_tried_again_for_two_days(self):
+        self.youtube(player_answer=player("", tracks=False))
+        self.api("POST", "/api/sync")
+        video = self.video()
+        self.assertEqual((video["transcript"], video["transcript_error"]), (None, "No captions (yet)"))
+        self.api("POST", "/api/sync")
+        self.assertEqual(len(self.web.posted), 2)
+        later = server.now() + 3 * 86400
+        with mock.patch.object(server, "now", lambda: later):
+            self.api("POST", "/api/sync")
+        self.assertEqual(len(self.web.posted), 2)
+
+    def test_why_a_video_has_no_transcript(self):
+        self.youtube()
+        url = "https://www.youtube.com/watch?v=abcdefghijk"
+        answers = [
+            (player("", status="LOGIN_REQUIRED"), CAPTIONS, "YouTube says: This video is private"),
+            ("<html>Not JSON</html>", CAPTIONS, "YouTube's answer about the video could not be read"),
+            (None, json3(), "The captions are empty"),
+            (None, "Not JSON", "The captions could not be read"),
+        ]
+        for answer, captions, error in answers:
+            self.web.pages["/youtubei/v1/player?prettyPrint=false"] = (200, "application/json", answer or player("{web}/api/timedtext?v=abcdefghijk"))
+            self.web.pages["/api/timedtext?v=abcdefghijk&lang=en&fmt=json3"] = (200, "application/json", captions)
+            with self.assertRaises(server.FetchError) as caught:
+                server.fetch_transcript(url)
+            self.assertEqual(str(caught.exception), error)
+        with self.assertRaises(server.FetchError):
+            server.fetch_transcript("https://example.com/watch?v=abcdefghijk")
+
+    def test_summaries_of_new_videos_once_they_are_on(self):
+        files = self.claude()
+        self.youtube()
+        self.api("POST", "/api/sync")
+        self.summarized()
+        self.assertFalse((files / "args").exists())
+        self.api("POST", "/api/settings", {"summaries": True})
+        state = self.summarized()
+        self.assertEqual((state["summaries"]["on"], state["summaries"]["claude"], state["summaries"]["error"]), (True, True, ""))
+        video = self.video()
+        self.assertEqual((video["summary"], video["summary_template"], video["summary_state"]), ("A summary, from [0:12] on.", "Briefing", "ready"))
+        prompt = (files / "prompt").read_text()
+        self.assertIn('"A video with captions" by Some Channel, published 2026-11-13, from its captions (by the creator, language en)', prompt)
+        self.assertIn("[0:01] Hello and welcome. Today: transcripts. They come from the captions.\n[0:50] That is all.", prompt)
+        self.assertIn(f"<instructions>\n{server.TEMPLATES[0][1]}\n</instructions>", prompt)
+        args = (files / "args").read_text().split("\n")[:-1]
+        self.assertEqual(args[args.index("--tools") + 1], "")
+        self.assertEqual(args[args.index("--model") + 1], server.SUMMARY_MODEL)
+        self.assertIn("--strict-mcp-config", args)
+        self.assertIn("--no-session-persistence", args)
+        self.assertFalse(Path((files / "cwd").read_text().strip()).exists())  # an empty directory, removed after
+        (files / "args").unlink()
+        self.api("POST", "/api/sync")
+        self.summarized()
+        self.assertFalse((files / "args").exists())
+
+    def test_the_reader_asks_for_a_summary_with_any_template(self):
+        files = self.claude("Worth it.")
+        self.youtube()
+        self.api("POST", "/api/sync")
+        video = self.items()[0]
+        self.api("POST", f"/api/items/{video['id']}/read", {"read": True})
+        templates = {t["name"]: t["id"] for t in self.api("GET", "/api/state")["templates"]}
+        self.api("POST", f"/api/items/{video['id']}/summarize", {"template": templates["Worth watching?"]})
+        self.summarized()
+        video = self.video()
+        self.assertEqual((video["summary"], video["summary_template"], video["summary_state"]), ("Worth it.", "Worth watching?", "ready"))
+        self.assertIn(dict(server.TEMPLATES)["Worth watching?"], (files / "prompt").read_text())
+        self.api("POST", f"/api/items/{video['id']}/summarize", {"template": 999}, status=400)
+        self.substack()
+        self.api("POST", "/api/sources", {"url": self.web.url + "/blog/"})
+        article = next(i for i in self.items() if i["kind"] == "article")
+        self.api("POST", f"/api/items/{article['id']}/summarize", {}, status=404)
+        self.stop()
+        self.start()
+        error = self.api("POST", f"/api/items/{video['id']}/summarize", {}, status=409)["error"]
+        self.assertIn("Claude Code", error)
+
+    def test_a_failed_summary_says_why_and_ends_after_three_tries(self):
+        files = self.claude()
+        (files / "fail").touch()
+        self.youtube()
+        self.api("POST", "/api/sync")
+        self.api("POST", "/api/settings", {"summaries": True})
+        state = self.summarized()
+        self.assertEqual(state["summaries"]["error"], "Claude Code: Not logged in · Please run /login")
+        video = self.video()
+        self.assertEqual((video["summary_state"], video["summary_error"]), ("waiting", "Claude Code: Not logged in · Please run /login"))
+        for _ in range(server.MAX_ATTEMPTS - 1):
+            self.api("POST", "/api/sync")
+            self.summarized()
+        self.assertEqual(self.video()["summary_state"], "failed")
+        self.assertEqual(self.summarized()["summaries"]["waiting"], 0)
+        (files / "fail").unlink()
+        self.api("POST", f"/api/items/{video['id']}/summarize", {})
+        state = self.summarized()
+        self.assertEqual((self.video()["summary_state"], state["summaries"]["error"]), ("ready", ""))
+        # Asked for again and failing as often: the failure shows, above the summary before.
+        (files / "fail").touch()
+        self.api("POST", f"/api/items/{video['id']}/summarize", {})
+        self.summarized()
+        for _ in range(server.MAX_ATTEMPTS - 1):
+            self.api("POST", "/api/sync")
+            self.summarized()
+        video = self.video()
+        self.assertEqual((video["summary_state"], video["summary"]), ("failed", "A summary, from [0:12] on."))
+
+    def test_stopping_the_server_stops_a_summary_without_counting_it(self):
+        files = self.claude()
+        (files / "slow").touch()
+        self.youtube()
+        self.api("POST", "/api/sync")
+        self.api("POST", "/api/settings", {"summaries": True})
+        for _ in range(200):
+            if (files / "pid").exists() and (files / "pid").read_text().strip():
+                break
+            time.sleep(0.05)
+        pid = int((files / "pid").read_text())
+        self.assertEqual(self.api("GET", "/api/state")["summaries"]["working"], self.items()[0]["id"])
+        self.stop()
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("Claude Code still runs")
+        self.start()
+        video = self.video()
+        self.assertEqual((video["summary_state"], video["summary_error"]), ("waiting", None))
+
+    def test_templates_can_be_added_changed_and_removed(self):
+        state = self.api("GET", "/api/state")
+        names = {t["name"]: t["id"] for t in state["templates"]}
+        self.assertEqual(list(names), ["Briefing", "Key points", "Worth watching?"])
+        self.assertEqual(state["summaries"]["template"], names["Briefing"])
+        short = self.api("POST", "/api/templates", {"name": " Short ", "prompt": "One sentence."})["template"]
+        self.assertEqual((short["name"], short["prompt"]), ("Short", "One sentence."))
+        self.api("POST", f"/api/templates/{short['id']}", {"name": "Brief", "prompt": "Two sentences."})
+        self.api("POST", "/api/settings", {"summaryTemplate": short["id"]})
+        state = self.api("GET", "/api/state")
+        self.assertEqual([t["name"] for t in state["templates"]], ["Brief", "Briefing", "Key points", "Worth watching?"])
+        self.assertEqual(state["summaries"]["template"], short["id"])
+        self.api("DELETE", f"/api/templates/{short['id']}")
+        again = self.api("POST", "/api/templates", {"name": "Short", "prompt": "One sentence."})["template"]
+        self.assertNotEqual(again["id"], short["id"])  # so it does not become the default removed
+        self.assertEqual(self.api("GET", "/api/state")["summaries"]["template"], names["Briefing"])
+        self.api("DELETE", f"/api/templates/{again['id']}")
+        self.api("DELETE", f"/api/templates/{names['Briefing']}")
+        self.assertEqual(self.api("GET", "/api/state")["summaries"]["template"], names["Key points"])  # the first left
+        del names["Briefing"]
+        for body in ({"name": "", "prompt": "x"}, {"name": "x"}, {"name": "x" * 101, "prompt": "x"}, {"name": "x", "prompt": 3}):
+            self.api("POST", "/api/templates", body, status=400)
+        self.api("POST", "/api/templates/999", {"name": "x", "prompt": "y"}, status=404)
+        self.api("DELETE", "/api/templates/999", status=404)
+        for body in ({}, {"summaryTemplate": 999}, {"summaryTemplate": True}, {"summaries": "yes"}):
+            self.api("POST", "/api/settings", body, status=400)
+        for template_id in names.values():
+            self.api("DELETE", f"/api/templates/{template_id}")
+        self.stop()
+        self.start()
+        state = self.api("GET", "/api/state")
+        self.assertEqual((state["templates"], state["summaries"]["template"]), ([], None))
+
+    def test_old_read_videos_are_deleted_with_their_transcript(self):
+        self.youtube()
+        self.api("POST", "/api/sync")
+        video = self.items()[0]
+        self.assertEqual(len(self.server.store._query("SELECT * FROM videos")), 1)
+        self.api("POST", f"/api/items/{video['id']}/read", {"read": True})
+        later = server.now() + 31 * 86400
+        with mock.patch.object(server, "now", lambda: later):
+            self.api("POST", "/api/sync")
+        self.assertEqual((self.items(), self.server.store._query("SELECT * FROM videos")), ([], []))
+
+    def test_removing_a_source_removes_its_videos(self):
+        self.youtube()
+        self.api("POST", "/api/sync")
+        self.api("DELETE", f"/api/sources/{self.items()[0]['source_id']}")
+        self.assertEqual(self.server.store._query("SELECT * FROM videos"), [])
+
 
 # Stands in for the update script. Files next to it decide what it does:
 # check.out is what check prints; channel holds the channel; check.fail,
@@ -618,6 +928,28 @@ class StoreTest(unittest.TestCase):
             self.store.page_failed(item_id, "HTTP 500")
         self.assertEqual(self.store.pages_to_fetch(), [])
         self.assertEqual((self.store.item(item_id)["state"], self.store.item(item_id)["error"]), ("failed", "HTTP 500"))
+
+    def test_the_captions_and_paragraphs_of_a_transcript(self):
+        en, de, asr = {"languageCode": "en"}, {"languageCode": "de"}, {"languageCode": "en", "kind": "asr"}
+
+        def answer(tracks, audio=None):
+            captions = {"captionTracks": tracks}
+            if audio is not None:
+                captions |= {"audioTracks": [{"defaultCaptionTrackIndex": audio}], "defaultAudioTrackIndex": 0}
+            return {"captions": {"playerCaptionsTracklistRenderer": captions}}
+
+        self.assertIs(server.caption_track(answer([de, en, asr], audio=1)), en)
+        self.assertIs(server.caption_track(answer([de, asr])), asr)
+        self.assertIs(server.caption_track(answer([de, en], audio=7)), de)
+        self.assertIsNone(server.caption_track({"playabilityStatus": {"status": "OK"}}))
+        self.assertIsNone(server.caption_track(answer([])))
+        # Without full stops, a paragraph ends after twice PARAGRAPH_SECONDS.
+        events = json.loads(json3(*((s, "and so on") for s in range(0, 150, 10))))["events"]
+        self.assertEqual([start for start, _ in server.paragraphs(events)], [0, 70, 140])
+        self.assertEqual(server.video_id("https://www.youtube.com/watch?v=abcdefghijk&t=10s"), "abcdefghijk")
+        self.assertEqual(server.video_id("https://youtu.be/abcdefghijk"), "abcdefghijk")
+        self.assertIsNone(server.video_id("https://www.youtube.com/@channel"))
+        self.assertEqual((server.clock(245), server.clock(3750)), ("4:05", "1:02:30"))
 
     def test_nothing_is_saved_for_a_removed_source(self):
         item_id = self.article(content=LONG)
